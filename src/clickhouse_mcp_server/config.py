@@ -1,10 +1,13 @@
 """Server configuration, read from CLICKHOUSE_* environment variables."""
 
+import ipaddress
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
+_HOSTNAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
 
 
 class ConfigError(ValueError):
@@ -19,27 +22,41 @@ class Config:
     password: str = field(default="", repr=False)
     database: str | None = None
     secure: bool = False
+    verify: bool = True
     allow_write: bool = False
     query_timeout: int = 30
     max_rows: int = 1000
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "Config":
-        host = env.get("CLICKHOUSE_HOST", "").strip()
-        if not host:
-            raise ConfigError("CLICKHOUSE_HOST is required")
         secure = _get_bool(env, "CLICKHOUSE_SECURE", default=False)
         return cls(
-            host=host,
+            host=_get_host(env),
             port=_get_int(env, "CLICKHOUSE_PORT", default=8443 if secure else 8123, maximum=65535),
             user=env.get("CLICKHOUSE_USER") or "default",
             password=env.get("CLICKHOUSE_PASSWORD", ""),
             database=env.get("CLICKHOUSE_DATABASE") or None,
             secure=secure,
+            verify=_get_bool(env, "CLICKHOUSE_VERIFY", default=True),
             allow_write=_get_bool(env, "CLICKHOUSE_ALLOW_WRITE", default=False),
             query_timeout=_get_int(env, "CLICKHOUSE_QUERY_TIMEOUT", default=30, maximum=3600),
             max_rows=_get_int(env, "CLICKHOUSE_MAX_ROWS", default=1000, maximum=100_000),
         )
+
+
+def _get_host(env: Mapping[str, str]) -> str:
+    host = env.get("CLICKHOUSE_HOST", "").strip()
+    if not host:
+        raise ConfigError("CLICKHOUSE_HOST is required")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        if not _HOSTNAME.fullmatch(host):
+            raise ConfigError(
+                "CLICKHOUSE_HOST must be a bare host name or IP address, without scheme, "
+                f"port or path (use CLICKHOUSE_PORT and CLICKHOUSE_SECURE), got {host!r}"
+            ) from None
+    return host
 
 
 def _get_bool(env: Mapping[str, str], name: str, *, default: bool) -> bool:
@@ -57,10 +74,6 @@ def _get_int(env: Mapping[str, str], name: str, *, default: int, maximum: int) -
     raw = env.get(name, "").strip()
     if not raw:
         return default
-    try:
-        value = int(raw)
-    except ValueError:
-        raise ConfigError(f"{name} must be an integer, got {raw!r}") from None
-    if not 1 <= value <= maximum:
-        raise ConfigError(f"{name} must be between 1 and {maximum}, got {value}")
-    return value
+    if not raw.isdecimal() or not 1 <= int(raw) <= maximum:
+        raise ConfigError(f"{name} must be a whole number from 1 to {maximum}, got {raw!r}")
+    return int(raw)

@@ -11,6 +11,7 @@ def test_defaults() -> None:
     assert config.user == "default"
     assert config.database is None
     assert config.secure is False
+    assert config.verify is True
     assert config.allow_write is False
 
 
@@ -29,6 +30,7 @@ def test_values_are_read_from_the_environment() -> None:
             "CLICKHOUSE_USER": "reader",
             "CLICKHOUSE_PASSWORD": "pw",
             "CLICKHOUSE_DATABASE": "analytics",
+            "CLICKHOUSE_VERIFY": "false",
             "CLICKHOUSE_ALLOW_WRITE": "1",
             "CLICKHOUSE_QUERY_TIMEOUT": "5",
             "CLICKHOUSE_MAX_ROWS": "50",
@@ -41,15 +43,23 @@ def test_values_are_read_from_the_environment() -> None:
         "pw",
         "analytics",
     )
-    assert (config.allow_write, config.query_timeout, config.max_rows) == (True, 5, 50)
+    assert (config.verify, config.allow_write) == (False, True)
+    assert (config.query_timeout, config.max_rows) == (5, 50)
+
+
+@pytest.mark.parametrize("host", ["localhost", "ch-1.internal.example.com", "10.0.0.7", "::1"])
+def test_bare_host_names_and_addresses_are_accepted(host: str) -> None:
+    assert Config.from_env({"CLICKHOUSE_HOST": host}).host == host
 
 
 @pytest.mark.parametrize(
     ("env", "fragment"),
     [
         ({}, "CLICKHOUSE_HOST is required"),
-        ({"CLICKHOUSE_HOST": "h", "CLICKHOUSE_PORT": "abc"}, "CLICKHOUSE_PORT must be an integer"),
-        ({"CLICKHOUSE_HOST": "h", "CLICKHOUSE_PORT": "70000"}, "CLICKHOUSE_PORT must be between"),
+        ({"CLICKHOUSE_HOST": "https://db.example.com"}, "CLICKHOUSE_HOST must be a bare host"),
+        ({"CLICKHOUSE_HOST": "db.example.com:8443"}, "CLICKHOUSE_HOST must be a bare host"),
+        ({"CLICKHOUSE_HOST": "h", "CLICKHOUSE_PORT": "abc"}, "CLICKHOUSE_PORT must be a whole"),
+        ({"CLICKHOUSE_HOST": "h", "CLICKHOUSE_PORT": "70000"}, "CLICKHOUSE_PORT must be a whole"),
         ({"CLICKHOUSE_HOST": "h", "CLICKHOUSE_ALLOW_WRITE": "maybe"}, "must be true or false"),
         ({"CLICKHOUSE_HOST": "h", "CLICKHOUSE_MAX_ROWS": "0"}, "CLICKHOUSE_MAX_ROWS must be"),
     ],
