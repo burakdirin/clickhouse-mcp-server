@@ -41,6 +41,8 @@ jobs:
           version: "0.13.12"
           python-version: ${{ matrix.python-version }}
       - run: uv sync --locked
+      - name: Check that server.json has the version of pyproject.toml
+        run: jq -e --arg v "$(uv version --short)" '.version == $v and all(.packages[]; .version == $v)' server.json
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run pyright

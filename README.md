@@ -160,6 +160,9 @@ uv run ruff check . && uv run ruff format --check .
 uv run pyright
 ```
 
+To release, set the new version in `pyproject.toml` and both places in `server.json`, date the
+CHANGELOG entry, and push a `vX.Y.Z` tag; the release workflow publishes to PyPI and the MCP Registry.
+
 ## License
 
 [MIT](LICENSE)

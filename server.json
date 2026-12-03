@@ -1,0 +1,77 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.burakdirin/clickhouse-mcp-server",
+  "title": "ClickHouse",
+  "description": "Query ClickHouse databases from AI assistants, read-only by default with opt-in writes.",
+  "repository": {
+    "url": "https://github.com/burakdirin/clickhouse-mcp-server",
+    "source": "github"
+  },
+  "version": "0.2.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "clickhouse-mcp-server",
+      "version": "0.2.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "CLICKHOUSE_HOST",
+          "description": "ClickHouse host name or IP address, without scheme or port.",
+          "isRequired": true
+        },
+        {
+          "name": "CLICKHOUSE_PORT",
+          "description": "HTTP(S) port; 8123, or 8443 when CLICKHOUSE_SECURE is true.",
+          "format": "number"
+        },
+        {
+          "name": "CLICKHOUSE_USER",
+          "description": "User name; use a dedicated user with SELECT grants only.",
+          "default": "default"
+        },
+        {
+          "name": "CLICKHOUSE_PASSWORD",
+          "description": "Password of the ClickHouse user.",
+          "isSecret": true
+        },
+        {
+          "name": "CLICKHOUSE_DATABASE",
+          "description": "Default database for unqualified table names."
+        },
+        {
+          "name": "CLICKHOUSE_SECURE",
+          "description": "Connect over HTTPS.",
+          "format": "boolean",
+          "default": "false"
+        },
+        {
+          "name": "CLICKHOUSE_VERIFY",
+          "description": "Verify the server's TLS certificate.",
+          "format": "boolean",
+          "default": "true"
+        },
+        {
+          "name": "CLICKHOUSE_ALLOW_WRITE",
+          "description": "Offer the clickhouse_execute tool, which can change data and schema.",
+          "format": "boolean",
+          "default": "false"
+        },
+        {
+          "name": "CLICKHOUSE_QUERY_TIMEOUT",
+          "description": "Seconds before ClickHouse stops a statement.",
+          "format": "number",
+          "default": "30"
+        },
+        {
+          "name": "CLICKHOUSE_MAX_ROWS",
+          "description": "Most rows clickhouse_query returns.",
+          "format": "number",
+          "default": "1000"
+        }
+      ]
+    }
+  ]
+}
