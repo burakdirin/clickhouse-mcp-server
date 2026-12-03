@@ -47,6 +47,7 @@ select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
 [tool.pyright]
 include = ["src", "tests"]
 typeCheckingMode = "standard"
+reportDeprecated = "error"
 pythonVersion = "3.11"
 
 [tool.pytest.ini_options]

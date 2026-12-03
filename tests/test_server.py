@@ -7,7 +7,7 @@ localhost), so CI can point them at a service container.
 import asyncio
 import os
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Any
@@ -28,7 +28,7 @@ def anyio_backend() -> str:
 
 
 @asynccontextmanager
-async def connect(**overrides: Any) -> AsyncIterator[Client]:
+async def connect(**overrides: Any) -> AsyncGenerator[Client, None]:
     config = replace(Config.from_env({"CLICKHOUSE_HOST": "localhost", **os.environ}), **overrides)
     async with Client(build_server(config), raise_exceptions=True) as client:
         yield client

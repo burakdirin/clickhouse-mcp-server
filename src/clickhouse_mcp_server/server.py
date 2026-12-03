@@ -2,7 +2,7 @@
 
 import os
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from importlib.metadata import version
 from typing import Annotated
@@ -69,7 +69,7 @@ async def clickhouse_execute(sql: Sql, ctx: Context[Database]) -> ExecuteResult:
 
 def build_server(config: Config) -> MCPServer[Database]:
     @asynccontextmanager
-    async def lifespan(_: MCPServer[Database]) -> AsyncIterator[Database]:
+    async def lifespan(_: MCPServer[Database]) -> AsyncGenerator[Database, None]:
         database = Database(config)
         try:
             yield database
