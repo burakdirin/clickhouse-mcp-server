@@ -44,3 +44,14 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv run pyright
       - run: uv run pytest
+      - name: Build the Docker image
+        if: matrix.python-version == '3.14'
+        run: docker build -t clickhouse-mcp-server .
+      - name: Smoke-test the Docker image over stdio
+        if: matrix.python-version == '3.14'
+        env:
+          CLICKHOUSE_MCP_COMMAND: >-
+            docker run -i --rm --network host
+            -e CLICKHOUSE_HOST -e CLICKHOUSE_PORT -e CLICKHOUSE_USER -e CLICKHOUSE_PASSWORD
+            clickhouse-mcp-server
+        run: uv run pytest -k stdio
