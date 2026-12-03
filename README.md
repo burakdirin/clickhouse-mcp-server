@@ -20,10 +20,11 @@ Both tools take a single `sql` argument holding exactly one statement; ClickHous
 does not accept several statements per request. Use fully qualified `database.table` names. There
 is no tool for switching databases: `CLICKHOUSE_DATABASE` only sets the default.
 
-`clickhouse_query` is made read-only by ClickHouse itself (the `readonly=1` setting on every
-request), not by inspecting the SQL. Results are capped at `CLICKHOUSE_MAX_ROWS` rows and about
-250 KB of JSON; `truncated` is `true` when more data matched. 64-bit and wider integers, Decimals
-and NaN/Inf are returned as strings so no precision is lost.
+`clickhouse_query` is made read-only by ClickHouse itself, not by inspecting the SQL: either the
+user is already read-only, or the server switches every request to `readonly = 1` (see
+[Security](#security)). Results are streamed and capped at `CLICKHOUSE_MAX_ROWS` rows and 256 KB
+of UTF-8 JSON; `truncated` is `true` when more data matched. Numbers that JSON cannot hold
+exactly (64-bit and wider integers, Decimals, NaN and Inf) are returned as strings.
 
 ## Installation
 
@@ -67,7 +68,9 @@ docker build -t clickhouse-mcp-server .
 docker run -i --rm -e CLICKHOUSE_HOST=host.docker.internal clickhouse-mcp-server
 ```
 
-Use `docker run -i ...` as the `command` of the configuration above.
+Use `docker run -i ...` as the `command` of the configuration above. `host.docker.internal`
+reaches a ClickHouse on your machine with Docker Desktop; on Linux, also pass
+`--add-host=host.docker.internal:host-gateway`.
 
 ## Configuration
 
@@ -76,29 +79,49 @@ Invalid values stop the server at startup with a message saying which one.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `CLICKHOUSE_HOST` | required | ClickHouse host name. |
+| `CLICKHOUSE_HOST` | required | Host name or IP address, without scheme or port. |
 | `CLICKHOUSE_PORT` | `8123`, or `8443` when `CLICKHOUSE_SECURE` is true | HTTP(S) port. |
 | `CLICKHOUSE_USER` | `default` | User name. |
 | `CLICKHOUSE_PASSWORD` | empty | Password. |
 | `CLICKHOUSE_DATABASE` | the user's default | Default database. |
 | `CLICKHOUSE_SECURE` | `false` | Use HTTPS. |
+| `CLICKHOUSE_VERIFY` | `true` | Verify the server's TLS certificate. Turn off only for self-signed test servers. |
 | `CLICKHOUSE_ALLOW_WRITE` | `false` | Register the `clickhouse_execute` tool. |
 | `CLICKHOUSE_QUERY_TIMEOUT` | `30` | Seconds before ClickHouse stops a statement. |
 | `CLICKHOUSE_MAX_ROWS` | `1000` | Most rows `clickhouse_query` returns. |
 
 ## Security
 
-- **Use a dedicated ClickHouse user.** Give it `SELECT` on the databases the assistant should see
-  and nothing else, and attach a [settings profile](https://clickhouse.com/docs/operations/settings/settings-profiles)
-  with `readonly = 1`. The server's own protections are a second layer: everything the configured
-  user may read, the assistant can read.
-- **Writing is opt-in.** With `CLICKHOUSE_ALLOW_WRITE=true` the server also offers
-  `clickhouse_execute`, which runs with all privileges of the configured user, including `DROP`.
-  Enable it only with a user whose grants match what you are willing to let the assistant change,
-  and keep your client's tool-call confirmation on.
-- **Query results go to the model.** Anything returned is sent to your AI provider. Do not expose
-  tables holding data that must not leave your environment.
-- The password is only used to connect. It is never included in tool results or error messages.
+Use a dedicated ClickHouse user, `GRANT SELECT` on the databases the assistant should see and
+nothing else. In particular do not grant `KILL QUERY` or `SYSTEM`: read-only mode still allows
+`KILL QUERY`, which would let the assistant cancel other queries of that user. Everything the
+user may read, the assistant can read, and query results are sent to your AI provider.
+
+How read-only mode is enforced depends on the user's `readonly` setting:
+
+| User's `readonly` | What happens |
+| --- | --- |
+| `0` (the default) | The server sends `readonly = 1` with every `clickhouse_query` request, along with its timeout, row cap and number formatting. If a profile constraint forbids changing `readonly`, `clickhouse_query` refuses to run. |
+| `1` | ClickHouse blocks writes and every setting change, so the server cannot apply its own timeout, row cap or number formatting; it logs which ones on stderr. Rows and size are still capped on the client, but NaN and Inf come back as `null`, and timeouts and memory limits must come from the user's profile. |
+| `2` | ClickHouse blocks writes but allows setting changes. The server applies all its settings, but a query can override them with a `SETTINGS` clause, so put limits that matter in profile constraints. |
+
+A setup that keeps limits in force whichever way the server behaves is `readonly = 2` with
+constrained limits. `MIN 1` matters: `0` means unlimited for these settings.
+
+```sql
+CREATE SETTINGS PROFILE mcp_profile SETTINGS
+    readonly = 2,
+    max_execution_time = 30 MIN 1 MAX 60,
+    max_memory_usage = 4000000000 MIN 1 MAX 4000000000;
+CREATE USER mcp IDENTIFIED BY 'your-password' SETTINGS PROFILE 'mcp_profile';
+GRANT SELECT ON analytics.* TO mcp;
+```
+
+Writing is opt-in. With `CLICKHOUSE_ALLOW_WRITE=true` the server also offers
+`clickhouse_execute`, which runs with all privileges of the configured user, including `DROP`.
+Enable it only with a user whose grants match what you are willing to let the assistant change,
+and keep your client's tool-call confirmation on. The password is only used to connect; it is
+never included in tool results or error messages.
 
 ## Development
 
@@ -106,11 +129,12 @@ Invalid values stop the server at startup with a message saying which one.
 uv sync
 ```
 
-The tests run against a real ClickHouse. Start one, for example with Docker:
+The tests run against a real ClickHouse, with a user that may create users (some tests run as
+read-only users). Start one, for example with Docker:
 
 ```bash
 docker run -d --rm -p 8123:8123 -e CLICKHOUSE_USER=ci -e CLICKHOUSE_PASSWORD=ci \
-  clickhouse/clickhouse-server:26.9
+  -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 clickhouse/clickhouse-server:26.9
 ```
 
 then point the tests at it with the same variables the server uses (the host defaults to

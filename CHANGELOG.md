@@ -16,21 +16,28 @@ A rewrite. Nothing is backward compatible with 0.1.x.
   writing is allowed). Each call takes one statement; semicolon-separated batches and `USE`
   are gone, so use fully qualified `database.table` names.
 - **Structured results.** Tools return structured output (`columns`, `rows`, `row_count`,
-  `truncated`) instead of a JSON string, and errors are reported as tool errors.
-  Large integers and Decimals are returned as strings.
-- **Environment variables.** `CLICKHOUSE_HOST` is now required (no `localhost` default),
-  `CLICKHOUSE_PORT` is the HTTP port (8123/8443, formerly the native 9000), and
-  `CLICKHOUSE_READONLY` is replaced by `CLICKHOUSE_ALLOW_WRITE`. Added `CLICKHOUSE_SECURE`,
-  `CLICKHOUSE_QUERY_TIMEOUT` and `CLICKHOUSE_MAX_ROWS`. `.env` files are no longer read.
+  `truncated`) with the same data as compact JSON text, and errors are reported as tool errors.
+  Numbers JSON cannot hold exactly are returned as strings. Results are streamed and capped by
+  rows and by 256 KB of UTF-8, so a large result never has to fit in memory.
+- **Environment variables.** `CLICKHOUSE_HOST` is now required (no `localhost` default) and must
+  be a bare host name or IP address, `CLICKHOUSE_PORT` is the HTTP port (8123/8443, formerly the
+  native 9000), and `CLICKHOUSE_READONLY` is replaced by `CLICKHOUSE_ALLOW_WRITE`. Added `CLICKHOUSE_SECURE`,
+  `CLICKHOUSE_VERIFY`, `CLICKHOUSE_QUERY_TIMEOUT` and `CLICKHOUSE_MAX_ROWS`. `.env` files are no
+  longer read.
 - **Client library.** `clickhouse-driver` (native protocol) is replaced by `clickhouse-connect`
   (HTTP). The server needs the HTTP interface of ClickHouse.
 - **MCP SDK 2.** Requires `mcp>=2.3`.
+
+### Added
+- Users whose profile sets `readonly = 1` or `2` work; the server only sends
+  settings the user may change and refuses to query with a user that cannot be made read-only.
 
 ### Fixed
 - UUID and Decimal values no longer break JSON serialization.
 - Dates keep their date form and `DateTime64` keeps its precision.
 - Semicolons inside string literals are no longer treated as statement separators.
-- Error messages carry the ClickHouse error code and message, not stack traces.
+- Error messages carry the ClickHouse error code and message, not stack traces, including
+  errors raised after rows were sent, and say whether ClickHouse was unreachable or timed out.
 
 ### Removed
 - Smithery configuration (`smithery.yaml`), `requirements.txt`, `.env.example` and the

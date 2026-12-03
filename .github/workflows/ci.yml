@@ -21,6 +21,7 @@ jobs:
         env:
           CLICKHOUSE_USER: ci
           CLICKHOUSE_PASSWORD: ci
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
         ports:
           - 8123:8123
         options: >-
