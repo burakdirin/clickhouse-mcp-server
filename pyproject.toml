@@ -1,31 +1,54 @@
 [project]
 name = "clickhouse-mcp-server"
-version = "0.1.0"
-description = "An MCP server implementation for ClickHouse database integration"
+version = "0.2.0"
+description = "MCP server that lets AI assistants query ClickHouse, read-only by default"
 readme = "README.md"
-requires-python = ">=3.11"
 license = "MIT"
-dependencies = [ 
-    "mcp>=1.4.1",
-    "clickhouse-driver>=0.2.9",
-    "python-dotenv>=1.0.1",
+license-files = ["LICENSE"]
+authors = [{ name = "Burak Dirin", email = "burakdirin@gmail.com" }]
+requires-python = ">=3.11"
+keywords = ["mcp", "clickhouse", "model-context-protocol", "sql"]
+classifiers = [
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Topic :: Database",
+]
+dependencies = [
+    "clickhouse-connect[async]>=1.14,<2",
+    "mcp>=2.3,<3",
 ]
 
 [project.urls]
 Homepage = "https://github.com/burakdirin/clickhouse-mcp-server"
 Repository = "https://github.com/burakdirin/clickhouse-mcp-server"
-"Bug Tracker" = "https://github.com/burakdirin/clickhouse-mcp-server/issues"
-
-[[project.authors]]
-name = "Burak Dirin"
-email = "burakdirin@gmail.com"
-
-[build-system]
-requires = [ "hatchling",]
-build-backend = "hatchling.build"
+Issues = "https://github.com/burakdirin/clickhouse-mcp-server/issues"
 
 [project.scripts]
 clickhouse-mcp-server = "clickhouse_mcp_server:main"
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/clickhouse_mcp_server"]
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "anyio",
+    "pyright",
+    "pytest",
+    "ruff",
+]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
+
+[tool.pyright]
+include = ["src", "tests"]
+typeCheckingMode = "standard"
+pythonVersion = "3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

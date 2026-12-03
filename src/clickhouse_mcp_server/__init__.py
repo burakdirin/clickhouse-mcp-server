@@ -1,15 +1,3 @@
-"""
-ClickHouse MCP Server
+from .server import build_server, main
 
-A server for interacting with ClickHouse databases through MCP.
-"""
-
-from .server import mcp
-
-
-def main() -> None:
-    """Run the ClickHouse MCP server"""
-    mcp.run()
-
-
-__all__ = ['mcp', 'main']
+__all__ = ["build_server", "main"]
