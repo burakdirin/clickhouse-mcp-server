@@ -1,11 +1,11 @@
-"""ClickHouse access: one lazily created HTTP client, streamed read-only results, clear errors."""
+"""ClickHouse access: one lazily created HTTP client, streamed responses, clear errors."""
 
 import asyncio
 import contextlib
 import json
 import logging
 import re
-from collections.abc import AsyncIterable, AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping
 from decimal import Decimal
 from typing import Any, cast
 
@@ -23,8 +23,8 @@ logger = logging.getLogger(__name__)
 
 # Upper bound on the UTF-8 size of the rows handed back to the model.
 MAX_RESULT_BYTES = 256_000
-
-_CONNECT_TIMEOUT = 10
+# Time a call may take beyond CLICKHOUSE_QUERY_TIMEOUT before the server gives up on it.
+_TIMEOUT_MARGIN = 10
 
 # One JSON array per line after a line of column names and a line of column types, so rows
 # can be read one by one and the stream closed as soon as enough have arrived.
@@ -71,10 +71,6 @@ class QueryResult(BaseModel):
     )
 
 
-class ExecuteResult(BaseModel):
-    written_rows: int = Field(description="Rows written by the statement, 0 for DDL.")
-
-
 class Database:
     def __init__(self, config: Config) -> None:
         self._config = config
@@ -91,52 +87,28 @@ class Database:
         """Run one reading statement in read-only mode and return at most max_rows rows."""
         if _first_keyword(sql) not in _READ_KEYWORDS:
             raise ToolError(_NOT_A_READ)
-        client = await self._connect()
-        settings = self._read_only_settings(client)
-        try:
-            stream = await client.raw_stream(sql, settings=settings, fmt=_FORMAT)
-        except Exception as exc:
-            error = self._translate(exc)
-            if _FORMAT_CLAUSE.search(sql) and "(FORMAT) (line" in str(error):
-                # The parser failed at the FORMAT clause appended here because the statement
-                # already has one.
-                error = ToolError(_FORMAT_ERROR)
-            raise error from exc
-        try:
-            async with stream:
-                return await _read_result(_chunks(stream), self._config.max_rows)
-        except ToolError:
-            raise
-        except TimeoutError as exc:
-            raise self._translate(exc) from exc
-        except Exception as exc:
-            raise ToolError(
-                f"Lost the connection to ClickHouse at {self._address} while reading the "
-                f"result ({type(exc).__name__})"
-            ) from exc
+        async with self._deadline():
+            client = await self._connect()
+            settings = self._read_only_settings(client)
+            try:
+                async with self._stream(client, sql, settings, _FORMAT) as lines:
+                    return await _read_result(lines, self._config.max_rows)
+            except ToolError as error:
+                if _FORMAT_CLAUSE.search(sql) and "(FORMAT) (line" in str(error):
+                    # The parser failed at the FORMAT clause appended here because the
+                    # statement already has one.
+                    raise ToolError(_FORMAT_ERROR) from error
+                raise
 
-    async def execute(self, sql: str) -> ExecuteResult:
+    async def execute(self, sql: str) -> None:
         """Run one statement that may change data or schema, discarding any rows it returns."""
-        client = await self._connect()
-        settings = _changeable(
-            client.server_settings,
-            {
-                "max_execution_time": self._timeout,
-                # Rows a statement returns are not used; Null makes the server drop them.
-                "default_format": "Null",
-                # Bounds output when the statement names its own FORMAT. It does not limit
-                # INSERT ... SELECT or CREATE ... AS SELECT.
-                "max_result_bytes": MAX_RESULT_BYTES,
-                "result_overflow_mode": "break",
-            },
-        )
-        if "result_overflow_mode" not in settings:
-            settings.pop("max_result_bytes", None)
-        try:
-            summary = await client.command(sql, settings=settings)
-        except Exception as exc:
-            raise self._translate(exc) from exc
-        return ExecuteResult(written_rows=getattr(summary, "written_rows", 0))
+        async with self._deadline():
+            client = await self._connect()
+            settings = _changeable(client.server_settings, {"max_execution_time": self._timeout})
+            async with self._stream(client, sql, settings) as lines:
+                tail = await lines.drain()
+        if "__exception__" in tail and (message := _server_message(tail)):
+            raise ToolError(message)
 
     @property
     def _address(self) -> str:
@@ -145,6 +117,35 @@ class Database:
     @property
     def _timeout(self) -> int:
         return self._config.query_timeout
+
+    @contextlib.asynccontextmanager
+    async def _deadline(self) -> AsyncGenerator[None, None]:
+        """Bound the whole call: ClickHouse's progress keepalives defeat socket read timeouts."""
+        try:
+            async with asyncio.timeout(self._timeout + _TIMEOUT_MARGIN):
+                yield
+        except TimeoutError:
+            raise ToolError(f"Timed out waiting for ClickHouse at {self._address}") from None
+
+    @contextlib.asynccontextmanager
+    async def _stream(
+        self, client: AsyncClient, sql: str, settings: dict[str, Any], fmt: str | None = None
+    ) -> AsyncGenerator["_Lines", None]:
+        """Send one statement and yield its response line by line."""
+        try:
+            stream = await client.raw_stream(sql, settings=settings, fmt=fmt)
+        except Exception as exc:
+            raise self._translate(exc) from exc
+        try:
+            async with stream:
+                yield _Lines(_chunks(stream))
+        except (ToolError, TimeoutError):
+            raise
+        except Exception as exc:
+            raise ToolError(
+                f"Lost the connection to ClickHouse at {self._address} while reading the "
+                f"result ({type(exc).__name__})"
+            ) from exc
 
     async def _connect(self) -> AsyncClient:
         async with self._lock:
@@ -159,8 +160,7 @@ class Database:
                         database=cfg.database,
                         secure=cfg.secure,
                         verify=cfg.verify,
-                        connect_timeout=_CONNECT_TIMEOUT,
-                        send_receive_timeout=cfg.query_timeout + 10,
+                        send_receive_timeout=cfg.query_timeout + _TIMEOUT_MARGIN,
                     )
                 except Exception as exc:
                     raise self._translate(exc) from exc
@@ -189,9 +189,19 @@ class Database:
             settings["readonly"] = 1
         optional = {
             "max_execution_time": self._timeout,
+            "timeout_overflow_mode": "throw",
+            # Stops the query on the server when the result is cut short or the call times out.
+            "cancel_http_readonly_queries_on_client_close": 1,
             # Lets the server stop after one row more than needed to detect truncation.
             "max_result_rows": cfg.max_rows + 1,
             "result_overflow_mode": "break",
+            # Pin the documented value representation against a profile's own choices.
+            "date_time_output_format": "simple",
+            "output_format_decimal_trailing_zeros": 0,
+            "output_format_json_quote_64bit_integers": 0,
+            "output_format_json_quote_decimals": 0,
+            "output_format_json_quote_denormals": 0,
+            "output_format_json_named_tuples_as_objects": 1,
         }
         applied = _changeable(server, optional)
         if "result_overflow_mode" not in applied:
@@ -199,8 +209,7 @@ class Database:
             applied.pop("max_result_rows", None)
         if skipped := sorted(set(optional) - set(applied)):
             logger.warning(
-                "The ClickHouse user %r may not change %s; clickhouse_query runs without them. "
-                "Row and size caps still apply on the client.",
+                "The ClickHouse user %r may not change %s; clickhouse_query runs without them.",
                 cfg.user,
                 ", ".join(skipped),
             )
@@ -211,12 +220,8 @@ class Database:
         """Turn a driver error into a short message without stack traces or credentials."""
         if isinstance(exc, ToolError):
             return exc
-        cause = exc.__cause__ if isinstance(exc, OperationalError) else exc
-        if isinstance(cause, TimeoutError):
-            message = (
-                f"Timed out waiting for ClickHouse at {self._address} (connecting is limited to "
-                f"{_CONNECT_TIMEOUT} seconds, waiting for data to {self._timeout + 10} seconds)"
-            )
+        if isinstance(exc.__cause__, TimeoutError):
+            message = f"Timed out waiting for ClickHouse at {self._address}"
         elif isinstance(exc, OperationalError):
             reason = _CONNECT_NOISE.sub("", _first_line(exc)).removeprefix("Network Error: ")
             if reason.startswith("[") and reason.endswith("]"):
@@ -273,53 +278,66 @@ class _LineTooLongError(Exception):
 
 
 class _Lines:
-    """Splits a byte stream into lines without ever buffering more than the result budget."""
+    """Splits a byte stream into decoded lines without buffering more than the result budget.
+
+    Strings that are not valid UTF-8, which ClickHouse passes through as stored, are decoded
+    with replacement characters.
+    """
 
     def __init__(self, chunks: AsyncIterable[bytes]) -> None:
         self._chunks = aiter(chunks)
         self._buffer = bytearray()
 
     @property
-    def pending(self) -> bytes:
-        """The start of the line not yet returned."""
-        return bytes(self._buffer[:1])
+    def pending(self) -> str:
+        """The first character of the line not yet returned."""
+        return bytes(self._buffer[:1]).decode(errors="replace")
 
-    async def next(self) -> bytes | None:
+    async def _read(self) -> bool:
+        chunk = await anext(self._chunks, None)
+        if chunk is None:
+            return False
+        self._buffer += chunk
+        return True
+
+    async def next(self) -> str | None:
         while (end := self._buffer.find(b"\n")) < 0:
             if len(self._buffer) > MAX_RESULT_BYTES:
                 raise _LineTooLongError
-            chunk = await anext(self._chunks, None)
-            if chunk is None:
+            if not await self._read():
                 line = bytes(self._buffer)
                 self._buffer.clear()
-                return line or None
-            self._buffer += chunk
+                return line.decode(errors="replace") if line else None
         line = bytes(self._buffer[:end])
         del self._buffer[: end + 1]
-        return line
+        return line.decode(errors="replace")
 
-    async def rest(self) -> bytes:
+    async def rest(self) -> str:
         """Whatever is left in the stream, up to the result budget.
 
         Used to read an error message. ClickHouse aborts the response after it, so a broken
         connection here ends the message rather than being an error of its own.
         """
         with contextlib.suppress(Exception):
-            while len(self._buffer) <= MAX_RESULT_BYTES:
-                chunk = await anext(self._chunks, None)
-                if chunk is None:
-                    break
-                self._buffer += chunk
-        return bytes(self._buffer)
+            while len(self._buffer) <= MAX_RESULT_BYTES and await self._read():
+                pass
+        return self._buffer.decode(errors="replace")
+
+    async def drain(self) -> str:
+        """Read to the end, keeping only the last part, where an error would be."""
+        while await self._read():
+            del self._buffer[:-65536]
+        return self._buffer.decode(errors="replace")
 
 
-async def _read_result(chunks: AsyncIterator[bytes], max_rows: int) -> QueryResult:
-    lines = _Lines(chunks)
+async def _read_result(lines: _Lines, max_rows: int) -> QueryResult:
     try:
         names = await _parse_line(lines, await lines.next())
         types = await _parse_line(lines, await lines.next())
     except _LineTooLongError:
         raise ToolError("The result has too many columns to return; select fewer.") from None
+    if names is None:
+        raise ToolError("ClickHouse sent an empty response, without even column names.")
     if not _is_header(names) or not _is_header(types) or len(names) != len(types):
         raise ToolError(_FORMAT_ERROR)
     columns = [Column(name=name, type=type_) for name, type_ in zip(names, types, strict=True)]
@@ -337,7 +355,7 @@ async def _read_result(chunks: AsyncIterator[bytes], max_rows: int) -> QueryResu
             return result(rows, truncated=True)
         if line is None:
             return result(rows, truncated=False)
-        size += len(line) + 1
+        size += len(line.encode()) + 1
         if len(rows) == max_rows or size > MAX_RESULT_BYTES:
             # Stop here, unless the line that did not fit is an error from ClickHouse.
             await _raise_unless_row(lines, line)
@@ -348,35 +366,27 @@ async def _read_result(chunks: AsyncIterator[bytes], max_rows: int) -> QueryResu
         rows.append(row)
 
 
-async def _raise_unless_row(lines: _Lines, line: bytes) -> None:
+async def _raise_unless_row(lines: _Lines, line: str) -> None:
     """Rows start with "["; anything else where a row should be is an error ClickHouse sent."""
-    if not line.startswith(b"["):
+    if not line.startswith("["):
         raise await _stream_error(lines, line)
 
 
-async def _parse_line(lines: _Lines, line: bytes | None) -> Any:
-    """Decode one line of the result.
-
-    Strings that are not valid UTF-8, which ClickHouse passes through as stored, come back
-    with replacement characters.
-    """
+async def _parse_line(lines: _Lines, line: str | None) -> Any:
     if line is None:
         return None
     try:
-        return json.loads(
-            line.decode(errors="replace"), parse_int=_parse_int, parse_float=_parse_float
-        )
+        return json.loads(line, parse_int=_parse_int, parse_float=_parse_float)
     except ValueError:
         raise await _stream_error(lines, line) from None
 
 
-async def _stream_error(lines: _Lines, line: bytes) -> ToolError:
+async def _stream_error(lines: _Lines, line: str) -> ToolError:
     """The error for a line where a row should be.
 
     Either ClickHouse failed after it began sending rows, or the output is in another format.
     """
-    text = (line + b"\n" + await lines.rest()).decode(errors="replace")
-    return ToolError(_server_message(text) or _FORMAT_ERROR)
+    return ToolError(_server_message(line + "\n" + await lines.rest()) or _FORMAT_ERROR)
 
 
 def _is_header(value: Any) -> bool:

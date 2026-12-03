@@ -14,7 +14,7 @@ It talks to ClickHouse over HTTP(S) with the official
 | Tool | Available | What it does |
 | --- | --- | --- |
 | `clickhouse_query` | always | Runs one read-only statement (`SELECT`, `WITH`, `SHOW`, `DESC`, `DESCRIBE`, `EXISTS`, `EXPLAIN`). Returns `columns`, `rows`, `row_count` and a `truncated` flag. |
-| `clickhouse_execute` | only with `CLICKHOUSE_ALLOW_WRITE=true` | Runs one statement that changes data or schema (`INSERT`, `CREATE`, `ALTER`, `DROP`, ...). Returns `written_rows`. |
+| `clickhouse_execute` | only with `CLICKHOUSE_ALLOW_WRITE=true` | Runs one statement that changes data or schema (`INSERT`, `CREATE`, `ALTER`, `DROP`, ...). Returns once it has finished; rows it returns are discarded. |
 
 Both tools take a single `sql` argument holding exactly one statement; ClickHouse's HTTP interface
 does not accept several statements per request. Use fully qualified `database.table` names. There
@@ -27,7 +27,9 @@ already read-only, or the server switches every request to `readonly = 1` (see
 of UTF-8 row data; `truncated` is `true` when more data matched. Each response carries the rows
 twice, as structured content and as the same JSON in text, so it stays under about 512 KB.
 Integers beyond 2^53 and Decimals that a float cannot hold exactly are returned as strings, NaN
-and Inf as `null`, and invalid UTF-8 with replacement characters.
+and Inf as `null`, dates and times as strings, named tuples as objects, and invalid UTF-8 with
+replacement characters. The server sets the output settings that give this representation; for
+a `readonly = 1` user, who may not change them, the profile's own output settings apply.
 
 ## Installation
 
@@ -102,14 +104,14 @@ can read, and query results are sent to your AI provider. Use a dedicated user a
 `clickhouse_query` adds two layers on top. It refuses any statement that does not start with one
 of the reading keywords above, because ClickHouse's read-only mode still allows statements such
 as `BACKUP`, some `SYSTEM` commands and `KILL QUERY`. And it runs every statement in read-only
-mode, which blocks writes and setting changes. How read-only mode is enforced depends on the
-user's `readonly` setting:
+mode, which blocks writes. How read-only mode is enforced depends on the user's `readonly`
+setting:
 
 | User's `readonly` | What happens |
 | --- | --- |
-| `0` (the default) | The server sends `readonly = 1` with every `clickhouse_query` request, along with its timeout and row cap. If a profile constraint forbids changing `readonly`, `clickhouse_query` refuses to run. |
-| `1` | ClickHouse blocks writes and every setting change, so the server cannot apply its own timeout or row cap; it logs this on stderr. Rows and size are still capped on the client. Timeouts and memory limits must come from the user's profile, and a query keeps running on the server after the client gives up on it. |
-| `2` | ClickHouse blocks writes but allows setting changes. The server applies its timeout and row cap, but a query can override them with a `SETTINGS` clause, so put limits that matter in profile constraints. |
+| `0` (the default) | The server sends `readonly = 1` with every `clickhouse_query` request, along with its timeout, row cap and output settings. If a profile constraint forbids changing `readonly`, `clickhouse_query` refuses to run. |
+| `1` | ClickHouse blocks writes and every setting change, so the server cannot apply its own timeout, row cap or output settings; it logs which on stderr. Rows and size are still capped on the client and the call still gives up after `CLICKHOUSE_QUERY_TIMEOUT` plus 10 seconds. Put `max_execution_time` and `cancel_http_readonly_queries_on_client_close = 1` in the profile, or a query keeps running on the server after the call gave up, and leave the output settings at their defaults. |
+| `2` | ClickHouse blocks writes but allows setting changes. The server applies its settings, but a statement can override them with a `SETTINGS` clause, so put limits that matter in profile constraints. Table functions such as `url`, `file` and `remote` run if the user's grants allow them, so grant only `SELECT` on databases. |
 
 The server sets no memory or scan limits of its own; put `max_memory_usage` and
 `max_bytes_to_read` in the user's settings profile. A profile that keeps limits in force
@@ -130,9 +132,9 @@ GRANT SELECT ON analytics.* TO mcp;
 Writing is opt-in. With `CLICKHOUSE_ALLOW_WRITE=true` the server also offers
 `clickhouse_execute`, which runs with all privileges of the configured user, including `DROP`.
 Enable it only with a user whose grants match what you are willing to let the assistant change,
-and keep your client's tool-call confirmation on. A user can always cancel its own queries with
-`KILL QUERY`, so do not share this user with other workloads. The password is only used to connect; it is
-never included in tool results or error messages.
+and keep your client's tool-call confirmation on. A user that may read `system.processes` can
+cancel its own queries with `KILL QUERY`, so do not share this user with other workloads. The
+password is only used to connect; it is never included in tool results or error messages.
 
 ## Development
 

@@ -29,12 +29,19 @@ pytestmark = pytest.mark.anyio
 
 ADMIN = Config.from_env({"CLICKHOUSE_HOST": "localhost", **os.environ})
 
-# Profiles a dedicated MCP user may have: readonly = 1, readonly = 2, and a user that is not
-# read-only and may not become read-only.
+# Profiles a dedicated MCP user may have: readonly = 1, readonly = 2, a user that is not
+# read-only and may not become read-only, and one with its own output and timeout choices.
 PROFILES = {
-    "readonly_1": "readonly = 1",
+    # As the README recommends, so that a query stops when the server gives up on it.
+    "readonly_1": "readonly = 1, cancel_http_readonly_queries_on_client_close = 1",
     "readonly_2": "readonly = 2",
     "locked": "readonly = 0 CONST",
+    "own_output": (
+        "output_format_json_quote_64bit_integers = 1, output_format_json_quote_decimals = 1, "
+        "output_format_json_quote_denormals = 1, output_format_decimal_trailing_zeros = 1, "
+        "date_time_output_format = 'unix_timestamp', "
+        "output_format_json_named_tuples_as_objects = 0, timeout_overflow_mode = 'break'"
+    ),
 }
 
 
@@ -121,7 +128,9 @@ TYPES_SQL = """
         toUInt64(42) AS small,
         nan AS not_a_number,
         [1, 2, 3] AS numbers,
-        map('a', 1, 'b', 2) AS pairs
+        map('a', 1, 'b', 2) AS pairs,
+        toDateTime('2024-02-29 13:14:15', 'UTC') AS stamp,
+        CAST((1, 'x'), 'Tuple(n UInt8, s String)') AS named
 """
 TYPES_ROW = [
     "61f0c404-5cb3-11e7-907b-a6006ad3dba0",
@@ -137,10 +146,12 @@ TYPES_ROW = [
     None,
     [1, 2, 3],
     {"a": 1, "b": 2},
+    "2024-02-29 13:14:15",
+    {"n": 1, "s": "x"},
 ]
 
 
-async def test_types_round_trip_without_loss() -> None:
+async def test_values_have_the_documented_representation() -> None:
     async with connect() as client:
         result = data(await query(client, TYPES_SQL))
 
@@ -158,6 +169,8 @@ async def test_types_round_trip_without_loss() -> None:
         "Float64",
         "Array(UInt8)",
         "Map(String, UInt8)",
+        "DateTime('UTC')",
+        "Tuple(n UInt8, s String)",
     ]
     assert result["rows"] == [TYPES_ROW]
     assert (result["row_count"], result["truncated"]) == (1, False)
@@ -265,8 +278,8 @@ async def test_execute_tool_writes_when_allowed() -> None:
         finally:
             await client.call_tool("clickhouse_execute", {"sql": f"DROP TABLE IF EXISTS {table}"})
 
-    assert create.structured_content == {"written_rows": 0}
-    assert insert.structured_content == {"written_rows": 3}
+    assert not create.is_error
+    assert not insert.is_error
     assert rows["rows"] == [[6]]
 
 
@@ -288,8 +301,8 @@ async def test_execute_discards_returned_rows_but_writes_all_selected_rows() -> 
         finally:
             await client.call_tool("clickhouse_execute", {"sql": f"DROP TABLE IF EXISTS {table}"})
 
-    assert insert.structured_content == {"written_rows": 1000000}
-    assert select.structured_content == {"written_rows": 0}
+    assert not insert.is_error
+    assert not select.is_error
     assert count["rows"] == [[1000000]]
 
 
@@ -338,6 +351,17 @@ async def test_error_after_rows_were_sent_is_reported(
     message = error_text(result)
     assert expected in message
     assert "\n" not in message
+
+
+async def test_size_cap_counts_invalid_utf8_as_replacement_characters() -> None:
+    async with connect() as client:
+        result = data(
+            await query(client, "SELECT unhex(repeat('ff', 1000)) AS raw FROM numbers(1000)")
+        )
+
+    size = len(json.dumps(result["rows"], ensure_ascii=False).encode())
+    assert result["truncated"] is True
+    assert MAX_RESULT_BYTES * 0.9 < size <= MAX_RESULT_BYTES
 
 
 async def test_error_right_after_the_row_cap_is_reported() -> None:
@@ -400,7 +424,7 @@ async def test_wrong_password_is_reported_without_the_url() -> None:
     assert "for url" not in message
 
 
-@pytest.mark.parametrize("profile", ["readonly_1", "readonly_2"])
+@pytest.mark.parametrize("profile", ["readonly_1", "readonly_2", "own_output"])
 async def test_read_only_users_get_the_same_values_and_caps(
     users: dict[str, Config], profile: str
 ) -> None:
@@ -410,6 +434,36 @@ async def test_read_only_users_get_the_same_values_and_caps(
 
     assert types["rows"] == [TYPES_ROW]
     assert (capped["row_count"], capped["truncated"]) == (5, True)
+
+
+@pytest.mark.parametrize(
+    ("profile", "sql"),
+    [
+        # readonly = 1: the server cannot set max_execution_time; the profile cancels the query.
+        ("readonly_1", "SELECT count() FROM (SELECT sleep(3) FROM numbers(1e12))"),
+        # readonly = 2: the statement lifts it, and progress keepalives hold the socket open.
+        (
+            "readonly_2",
+            "SELECT count() FROM (SELECT sleep(3) FROM numbers(1e12))"
+            " SETTINGS max_execution_time = 0",
+        ),
+    ],
+)
+async def test_runaway_query_is_stopped_at_the_deadline(
+    users: dict[str, Config], profile: str, sql: str
+) -> None:
+    async with connect(users[profile], query_timeout=1) as client:
+        result = await query(client, sql)
+    async with connect() as admin:
+        running = data(
+            await query(
+                admin,
+                f"SELECT count() FROM system.processes WHERE user = '{users[profile].user}'",
+            )
+        )
+
+    assert "Timed out waiting for ClickHouse" in error_text(result)
+    assert running["rows"] == [[0]]
 
 
 async def test_user_that_cannot_become_read_only_is_refused(users: dict[str, Config]) -> None:

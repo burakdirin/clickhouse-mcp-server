@@ -11,10 +11,10 @@ from typing import Annotated
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from .config import Config, ConfigError
-from .database import Database, ExecuteResult, QueryResult
+from .database import Database, QueryResult
 
 INSTRUCTIONS = (
     "ClickHouse is an analytical database: tables are often large, so look at the schema "
@@ -35,11 +35,11 @@ async def clickhouse_query(
 
     Use this for everything that reads data or metadata. The statement must start with
     SELECT, WITH, SHOW, DESCRIBE, EXISTS or EXPLAIN, and ClickHouse runs it in read-only
-    mode, so it cannot change data, schema or settings.
+    mode, so it cannot change data or schema.
 
     The SQL dialect is ClickHouse's, not MySQL or PostgreSQL. Send exactly one statement per
-    call and no FORMAT clause; the tool chooses the output format. Refer to tables as
-    `database.table`, because there is no per-session "current database".
+    call and no FORMAT clause; the tool chooses the output format. Prefer `database.table`
+    names; unqualified names refer to the server's configured default database.
 
     To discover the schema, run SHOW DATABASES, then SHOW TABLES FROM <database>, then
     DESCRIBE TABLE <database>.<table>. The system database has more detail, for example
@@ -54,9 +54,7 @@ async def clickhouse_query(
     return _structured(await ctx.request_context.lifespan_context.query(sql))
 
 
-async def clickhouse_execute(
-    sql: Sql, ctx: Context[Database]
-) -> Annotated[CallToolResult, ExecuteResult]:
+async def clickhouse_execute(sql: Sql, ctx: Context[Database]) -> str:
     """Run one SQL statement that changes data or schema on ClickHouse.
 
     Use this only for INSERT, CREATE, ALTER, DROP, TRUNCATE, OPTIMIZE and similar statements,
@@ -66,11 +64,13 @@ async def clickhouse_execute(
     The SQL dialect is ClickHouse's. Send exactly one statement per call and use fully
     qualified `database.table` names. Every call is independent: USE, SET and temporary
     tables have no lasting effect, so put settings in the statement's SETTINGS clause.
+    Rows the statement returns are discarded.
     """
-    return _structured(await ctx.request_context.lifespan_context.execute(sql))
+    await ctx.request_context.lifespan_context.execute(sql)
+    return "The statement finished."
 
 
-def _structured(result: BaseModel) -> CallToolResult:
+def _structured(result: QueryResult) -> CallToolResult:
     """Return the result as structured content plus the same data as compact JSON text."""
     data = result.model_dump(mode="json")
     text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
