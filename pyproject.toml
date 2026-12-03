@@ -42,12 +42,33 @@ dev = [
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
+select = [
+    "E", "W", "F", "I", "N", "UP", "B", "A", "C4", "SIM", "RET", "PIE", "PT", "PTH",
+    "ASYNC", "S", "BLE", "T20", "ERA", "PL", "RUF",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests assert on literal values, use throwaway passwords and build SQL from test constants.
+"tests/**" = ["S101", "S105", "S106", "S608", "PLR2004"]
 
 [tool.pyright]
 include = ["src", "tests"]
 typeCheckingMode = "standard"
+# The strict-mode checks that concern this code; strict's "unknown type" checks would only
+# report clickhouse-connect's partially typed signatures.
 reportDeprecated = "error"
+reportMissingParameterType = "error"
+reportMissingTypeArgument = "error"
+reportUnnecessaryCast = "error"
+reportUnnecessaryComparison = "error"
+reportUnnecessaryContains = "error"
+reportUnnecessaryIsInstance = "error"
+reportUnnecessaryTypeIgnoreComment = "error"
+reportUnusedClass = "error"
+reportUnusedFunction = "error"
+reportUnusedImport = "error"
+reportUnusedVariable = "error"
+reportPrivateUsage = "error"
 pythonVersion = "3.11"
 
 [tool.pytest.ini_options]
