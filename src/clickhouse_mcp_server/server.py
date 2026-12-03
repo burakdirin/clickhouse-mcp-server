@@ -33,10 +33,9 @@ async def clickhouse_query(
 ) -> Annotated[CallToolResult, QueryResult]:
     """Run one read-only SQL statement on ClickHouse and return the resulting rows.
 
-    Use this for everything that reads data or metadata: SELECT, WITH, SHOW, DESCRIBE,
-    EXISTS and EXPLAIN. ClickHouse runs the statement in read-only mode, so it cannot change
-    data, schema or settings. KILL QUERY still works in this mode and cancels other running
-    queries of the same user, so use it only when asked to.
+    Use this for everything that reads data or metadata. The statement must start with
+    SELECT, WITH, SHOW, DESCRIBE, EXISTS or EXPLAIN, and ClickHouse runs it in read-only
+    mode, so it cannot change data, schema or settings.
 
     The SQL dialect is ClickHouse's, not MySQL or PostgreSQL. Send exactly one statement per
     call and no FORMAT clause; the tool chooses the output format. Refer to tables as
@@ -48,9 +47,9 @@ async def clickhouse_query(
 
     Results are capped by row count and size. When more rows match than were returned,
     `truncated` is true; add filters, aggregations or a LIMIT instead of expecting the rest.
-    Values are JSON. Numbers that JSON cannot hold exactly (64-bit and wider integers,
-    Decimals, NaN and Inf) come back as strings; dates and times are strings; arrays, maps and
-    tuples are nested JSON.
+    Values are JSON. Integers beyond 2^53 and Decimals that a float cannot hold exactly come
+    back as strings, NaN and Inf as null, dates and times as strings, and arrays, maps and
+    tuples as nested JSON.
     """
     return _structured(await ctx.request_context.lifespan_context.query(sql))
 
@@ -93,6 +92,8 @@ def build_server(config: Config) -> MCPServer[Database]:
         instructions=INSTRUCTIONS,
         version=version("clickhouse-mcp-server"),
         lifespan=lifespan,
+        # The tool list never changes, so there is nothing to subscribe to.
+        subscriptions=False,
     )
     mcp.tool(
         title="Query ClickHouse (read-only)",

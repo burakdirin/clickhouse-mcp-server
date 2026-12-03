@@ -13,18 +13,21 @@ It talks to ClickHouse over HTTP(S) with the official
 
 | Tool | Available | What it does |
 | --- | --- | --- |
-| `clickhouse_query` | always | Runs one read-only statement (`SELECT`, `WITH`, `SHOW`, `DESCRIBE`, `EXISTS`, `EXPLAIN`). Returns `columns`, `rows`, `row_count` and a `truncated` flag. |
+| `clickhouse_query` | always | Runs one read-only statement (`SELECT`, `WITH`, `SHOW`, `DESC`, `DESCRIBE`, `EXISTS`, `EXPLAIN`). Returns `columns`, `rows`, `row_count` and a `truncated` flag. |
 | `clickhouse_execute` | only with `CLICKHOUSE_ALLOW_WRITE=true` | Runs one statement that changes data or schema (`INSERT`, `CREATE`, `ALTER`, `DROP`, ...). Returns `written_rows`. |
 
 Both tools take a single `sql` argument holding exactly one statement; ClickHouse's HTTP interface
 does not accept several statements per request. Use fully qualified `database.table` names. There
 is no tool for switching databases: `CLICKHOUSE_DATABASE` only sets the default.
 
-`clickhouse_query` is made read-only by ClickHouse itself, not by inspecting the SQL: either the
-user is already read-only, or the server switches every request to `readonly = 1` (see
+`clickhouse_query` only runs statements that start with `SELECT`, `WITH`, `SHOW`, `DESC`,
+`DESCRIBE`, `EXISTS` or `EXPLAIN`, and ClickHouse runs them in read-only mode: either the user is
+already read-only, or the server switches every request to `readonly = 1` (see
 [Security](#security)). Results are streamed and capped at `CLICKHOUSE_MAX_ROWS` rows and 256 KB
-of UTF-8 JSON; `truncated` is `true` when more data matched. Numbers that JSON cannot hold
-exactly (64-bit and wider integers, Decimals, NaN and Inf) are returned as strings.
+of UTF-8 row data; `truncated` is `true` when more data matched. Each response carries the rows
+twice, as structured content and as the same JSON in text, so it stays under about 512 KB.
+Integers beyond 2^53 and Decimals that a float cannot hold exactly are returned as strings, NaN
+and Inf as `null`, and invalid UTF-8 with replacement characters.
 
 ## Installation
 
@@ -92,27 +95,34 @@ Invalid values stop the server at startup with a message saying which one.
 
 ## Security
 
-Use a dedicated ClickHouse user, `GRANT SELECT` on the databases the assistant should see and
-nothing else. In particular do not grant `KILL QUERY` or `SYSTEM`: read-only mode still allows
-`KILL QUERY`, which would let the assistant cancel other queries of that user. Everything the
-user may read, the assistant can read, and query results are sent to your AI provider.
+The ClickHouse user's grants are the real control: everything the user may read, the assistant
+can read, and query results are sent to your AI provider. Use a dedicated user and
+`GRANT SELECT` on the databases the assistant should see and nothing else.
 
-How read-only mode is enforced depends on the user's `readonly` setting:
+`clickhouse_query` adds two layers on top. It refuses any statement that does not start with one
+of the reading keywords above, because ClickHouse's read-only mode still allows statements such
+as `BACKUP`, some `SYSTEM` commands and `KILL QUERY`. And it runs every statement in read-only
+mode, which blocks writes and setting changes. How read-only mode is enforced depends on the
+user's `readonly` setting:
 
 | User's `readonly` | What happens |
 | --- | --- |
-| `0` (the default) | The server sends `readonly = 1` with every `clickhouse_query` request, along with its timeout, row cap and number formatting. If a profile constraint forbids changing `readonly`, `clickhouse_query` refuses to run. |
-| `1` | ClickHouse blocks writes and every setting change, so the server cannot apply its own timeout, row cap or number formatting; it logs which ones on stderr. Rows and size are still capped on the client, but NaN and Inf come back as `null`, and timeouts and memory limits must come from the user's profile. |
-| `2` | ClickHouse blocks writes but allows setting changes. The server applies all its settings, but a query can override them with a `SETTINGS` clause, so put limits that matter in profile constraints. |
+| `0` (the default) | The server sends `readonly = 1` with every `clickhouse_query` request, along with its timeout and row cap. If a profile constraint forbids changing `readonly`, `clickhouse_query` refuses to run. |
+| `1` | ClickHouse blocks writes and every setting change, so the server cannot apply its own timeout or row cap; it logs this on stderr. Rows and size are still capped on the client. Timeouts and memory limits must come from the user's profile, and a query keeps running on the server after the client gives up on it. |
+| `2` | ClickHouse blocks writes but allows setting changes. The server applies its timeout and row cap, but a query can override them with a `SETTINGS` clause, so put limits that matter in profile constraints. |
 
-A setup that keeps limits in force whichever way the server behaves is `readonly = 2` with
-constrained limits. `MIN 1` matters: `0` means unlimited for these settings.
+The server sets no memory or scan limits of its own; put `max_memory_usage` and
+`max_bytes_to_read` in the user's settings profile. A profile that keeps limits in force
+whichever way the server behaves is `readonly = 2` with constrained limits. `MIN 1` matters
+because `0` means unlimited, and the `max_execution_time` maximum must be at least
+`CLICKHOUSE_QUERY_TIMEOUT`, which the server asks for on every query:
 
 ```sql
 CREATE SETTINGS PROFILE mcp_profile SETTINGS
     readonly = 2,
     max_execution_time = 30 MIN 1 MAX 60,
-    max_memory_usage = 4000000000 MIN 1 MAX 4000000000;
+    max_memory_usage = 4000000000 MIN 1 MAX 4000000000,
+    max_bytes_to_read = 50000000000 MIN 1 MAX 50000000000;
 CREATE USER mcp IDENTIFIED BY 'your-password' SETTINGS PROFILE 'mcp_profile';
 GRANT SELECT ON analytics.* TO mcp;
 ```
@@ -120,7 +130,8 @@ GRANT SELECT ON analytics.* TO mcp;
 Writing is opt-in. With `CLICKHOUSE_ALLOW_WRITE=true` the server also offers
 `clickhouse_execute`, which runs with all privileges of the configured user, including `DROP`.
 Enable it only with a user whose grants match what you are willing to let the assistant change,
-and keep your client's tool-call confirmation on. The password is only used to connect; it is
+and keep your client's tool-call confirmation on. A user can always cancel its own queries with
+`KILL QUERY`, so do not share this user with other workloads. The password is only used to connect; it is
 never included in tool results or error messages.
 
 ## Development

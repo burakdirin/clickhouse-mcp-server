@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import secrets
+import shlex
 from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -17,6 +18,7 @@ from typing import Any
 import clickhouse_connect
 import pytest
 from mcp import Client
+from mcp.client.stdio import StdioServerParameters
 from mcp.types import CallToolResult
 
 from clickhouse_mcp_server import build_server
@@ -110,46 +112,62 @@ TYPES_SQL = """
         toUUID('61f0c404-5cb3-11e7-907b-a6006ad3dba0') AS id,
         toDecimal64('12345678901.123456', 6) AS price,
         toDecimal128('1.123456789012345678901', 21) AS wide,
+        toDecimal32('2.5', 2) AS short,
         toDate('2024-02-29') AS day,
         toDateTime64('2024-02-29 13:14:15.123', 3) AS moment,
         CAST(NULL AS Nullable(String)) AS missing,
         toUInt64(18446744073709551615) AS big_unsigned,
+        toInt64(-9223372036854775808) AS big_signed,
+        toUInt64(42) AS small,
+        nan AS not_a_number,
         [1, 2, 3] AS numbers,
         map('a', 1, 'b', 2) AS pairs
 """
+TYPES_ROW = [
+    "61f0c404-5cb3-11e7-907b-a6006ad3dba0",
+    "12345678901.123456",
+    "1.123456789012345678901",
+    2.5,
+    "2024-02-29",
+    "2024-02-29 13:14:15.123",
+    None,
+    "18446744073709551615",
+    "-9223372036854775808",
+    42,
+    None,
+    [1, 2, 3],
+    {"a": 1, "b": 2},
+]
 
 
 async def test_types_round_trip_without_loss() -> None:
     async with connect() as client:
-        result = data(await query(client, TYPES_SQL + ", toInt64(-9223372036854775808) AS i64"))
+        result = data(await query(client, TYPES_SQL))
 
-    assert {c["name"]: c["type"] for c in result["columns"]} == {
-        "id": "UUID",
-        "price": "Decimal(18, 6)",
-        "wide": "Decimal(38, 21)",
-        "day": "Date",
-        "moment": "DateTime64(3)",
-        "missing": "Nullable(String)",
-        "big_unsigned": "UInt64",
-        "numbers": "Array(UInt8)",
-        "pairs": "Map(String, UInt8)",
-        "i64": "Int64",
-    }
-    assert result["rows"] == [
-        [
-            "61f0c404-5cb3-11e7-907b-a6006ad3dba0",
-            "12345678901.123456",
-            "1.123456789012345678901",
-            "2024-02-29",
-            "2024-02-29 13:14:15.123",
-            None,
-            "18446744073709551615",
-            [1, 2, 3],
-            {"a": 1, "b": 2},
-            "-9223372036854775808",
-        ]
+    assert [c["type"] for c in result["columns"]] == [
+        "UUID",
+        "Decimal(18, 6)",
+        "Decimal(38, 21)",
+        "Decimal(9, 2)",
+        "Date",
+        "DateTime64(3)",
+        "Nullable(String)",
+        "UInt64",
+        "Int64",
+        "UInt64",
+        "Float64",
+        "Array(UInt8)",
+        "Map(String, UInt8)",
     ]
+    assert result["rows"] == [TYPES_ROW]
     assert (result["row_count"], result["truncated"]) == (1, False)
+
+
+async def test_invalid_utf8_is_returned_with_replacement_characters() -> None:
+    async with connect() as client:
+        result = data(await query(client, "SELECT unhex('ff') AS raw, 'ok' AS fine"))
+
+    assert result["rows"] == [["\ufffd", "ok"]]
 
 
 async def test_text_content_is_compact_json_of_the_structured_result() -> None:
@@ -179,19 +197,58 @@ async def test_several_statements_are_rejected() -> None:
 @pytest.mark.parametrize(
     "sql",
     [
-        "CREATE TABLE default.should_not_exist (a Int8) ENGINE = Memory",
+        "BACKUP TABLE system.one TO File('mcp_test_backup')",
+        "SYSTEM STOP MERGES",
+        "KILL QUERY WHERE 1",
+        "INSERT INTO default.t VALUES (1)",
         "SET readonly = 0",
-        "SELECT 1 SETTINGS readonly = 0",
-        "SELECT 1 SETTINGS readonly = 0, max_execution_time = 0",
+        "(BACKUP TABLE system.one TO File('mcp_test_backup'))",
+        "-- SELECT\nSYSTEM FLUSH LOGS",
+        # ClickHouse nests block comments, so this is a BACKUP statement.
+        "/* /* */ SELECT */ BACKUP TABLE system.one TO File('mcp_test_backup')",
+        # ClickHouse also accepts # comments; anything not recognized is refused.
+        "# comment\nSELECT 1",
     ],
 )
-async def test_query_tool_cannot_write_or_lift_read_only(sql: str) -> None:
-    async with connect(allow_write=True) as client:
+async def test_query_tool_refuses_statements_other_than_reads(sql: str) -> None:
+    async with connect() as client:
         result = await query(client, sql)
-        exists = data(await query(client, "EXISTS TABLE default.should_not_exist"))
+
+    assert "clickhouse_query only runs statements that start with SELECT" in error_text(result)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "  -- note\n/* note */ ((SELECT 1))",
+        "with 1 as x select x",
+        "DESC TABLE system.one",
+        "DESCRIBE TABLE system.one",
+        "EXPLAIN SELECT 1",
+        "SHOW DATABASES",
+        "EXISTS TABLE system.one",
+    ],
+)
+async def test_query_tool_runs_reading_statements(sql: str) -> None:
+    async with connect() as client:
+        result = data(await query(client, sql))
+
+    assert result["row_count"] > 0
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT 1 SETTINGS readonly = 0",
+        "SELECT 1 SETTINGS readonly = 0, max_execution_time = 0",
+        "SELECT * FROM url('http://127.0.0.1:9/', 'LineAsString')",
+    ],
+)
+async def test_query_tool_cannot_lift_read_only(sql: str) -> None:
+    async with connect() as client:
+        result = await query(client, sql)
 
     assert "readonly" in error_text(result).lower()
-    assert exists["rows"] == [[0]]
 
 
 async def test_execute_tool_writes_when_allowed() -> None:
@@ -210,7 +267,30 @@ async def test_execute_tool_writes_when_allowed() -> None:
 
     assert create.structured_content == {"written_rows": 0}
     assert insert.structured_content == {"written_rows": 3}
-    assert rows["rows"] == [["6"]]
+    assert rows["rows"] == [[6]]
+
+
+async def test_execute_discards_returned_rows_but_writes_all_selected_rows() -> None:
+    table = f"default.mcp_test_{secrets.token_hex(8)}"
+    async with connect(allow_write=True) as client:
+        try:
+            await client.call_tool(
+                "clickhouse_execute", {"sql": f"CREATE TABLE {table} (a UInt64) ENGINE = Memory"}
+            )
+            insert = await client.call_tool(
+                "clickhouse_execute",
+                {"sql": f"INSERT INTO {table} SELECT number FROM numbers(1000000)"},
+            )
+            select = await client.call_tool(
+                "clickhouse_execute", {"sql": "SELECT number FROM numbers(10000000)"}
+            )
+            count = data(await query(client, f"SELECT count() FROM {table}"))
+        finally:
+            await client.call_tool("clickhouse_execute", {"sql": f"DROP TABLE IF EXISTS {table}"})
+
+    assert insert.structured_content == {"written_rows": 1000000}
+    assert select.structured_content == {"written_rows": 0}
+    assert count["rows"] == [[1000000]]
 
 
 @pytest.mark.parametrize(
@@ -260,16 +340,18 @@ async def test_error_after_rows_were_sent_is_reported(
     assert "\n" not in message
 
 
-async def test_statement_without_result_set_returns_an_empty_result() -> None:
+async def test_error_right_after_the_row_cap_is_reported() -> None:
+    sql = "SELECT number FROM numbers(300000) WHERE number < 10 OR throwIf(number = 250000, 'boom')"
+    async with connect(max_rows=10) as client:
+        result = await query(client, sql)
+
+    assert "ClickHouse error 395: boom" in error_text(result)
+
+
+@pytest.mark.parametrize("output", ["TSV", "JSONCompactEachRow", "Null"])
+async def test_format_clause_gets_a_clear_error(output: str) -> None:
     async with connect() as client:
-        result = data(await query(client, "USE system"))
-
-    assert result == {"columns": [], "rows": [], "row_count": 0, "truncated": False}
-
-
-async def test_format_clause_gets_a_clear_error() -> None:
-    async with connect() as client:
-        result = await query(client, "SELECT 1 FORMAT TSV")
+        result = await query(client, f"SELECT 1 AS a FORMAT {output}")
 
     assert "Remove any FORMAT clause" in error_text(result)
 
@@ -283,7 +365,7 @@ async def test_concurrent_queries_do_not_clash() -> None:
 
 async def test_sql_error_is_short_and_actionable() -> None:
     async with connect() as client:
-        result = await query(client, "SELEC 1")
+        result = await query(client, "SELECT (1")
 
     message = error_text(result)
     assert "ClickHouse error 62" in message
@@ -319,20 +401,15 @@ async def test_wrong_password_is_reported_without_the_url() -> None:
 
 
 @pytest.mark.parametrize("profile", ["readonly_1", "readonly_2"])
-async def test_read_only_users_can_query_with_lossless_values(
+async def test_read_only_users_get_the_same_values_and_caps(
     users: dict[str, Config], profile: str
 ) -> None:
     async with connect(users[profile], max_rows=5) as client:
         types = data(await query(client, TYPES_SQL))
         capped = data(await query(client, "SELECT arrayJoin(range(1000000)) AS n"))
-        write = await query(
-            client, "CREATE TABLE default.should_not_exist (a Int8) ENGINE = Memory"
-        )
 
-    assert types["rows"][0][1:3] == ["12345678901.123456", "1.123456789012345678901"]
-    assert types["rows"][0][6] == "18446744073709551615"
+    assert types["rows"] == [TYPES_ROW]
     assert (capped["row_count"], capped["truncated"]) == (5, True)
-    assert "readonly" in error_text(write).lower()
 
 
 async def test_user_that_cannot_become_read_only_is_refused(users: dict[str, Config]) -> None:
@@ -340,3 +417,23 @@ async def test_user_that_cannot_become_read_only_is_refused(users: dict[str, Con
         result = await query(client, "SELECT 1")
 
     assert "is not read-only and may not switch to read-only mode" in error_text(result)
+
+
+async def test_server_runs_over_stdio() -> None:
+    """Start the server as a client would. CI points CLICKHOUSE_MCP_COMMAND at the image."""
+    command = shlex.split(os.environ.get("CLICKHOUSE_MCP_COMMAND", "clickhouse-mcp-server"))
+    env = {
+        **os.environ,
+        "CLICKHOUSE_HOST": ADMIN.host,
+        "CLICKHOUSE_PORT": str(ADMIN.port),
+        "CLICKHOUSE_USER": ADMIN.user,
+        "CLICKHOUSE_PASSWORD": ADMIN.password,
+        "CLICKHOUSE_ALLOW_WRITE": "false",
+    }
+    params = StdioServerParameters(command=command[0], args=command[1:], env=env)
+    async with Client(params) as client:
+        tools = (await client.list_tools()).tools
+        result = data(await query(client, "SELECT 1 AS one"))
+
+    assert [tool.name for tool in tools] == ["clickhouse_query"]
+    assert result["rows"] == [[1]]

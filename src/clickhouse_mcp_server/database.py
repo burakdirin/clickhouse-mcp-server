@@ -24,19 +24,36 @@ logger = logging.getLogger(__name__)
 # Upper bound on the UTF-8 size of the rows handed back to the model.
 MAX_RESULT_BYTES = 256_000
 
+_CONNECT_TIMEOUT = 10
+
 # One JSON array per line after a line of column names and a line of column types, so rows
 # can be read one by one and the stream closed as soon as enough have arrived.
 _FORMAT = "JSONCompactEachRowWithNamesAndTypes"
 # Integers beyond this lose precision in common JSON parsers.
 _MAX_SAFE_INT = 2**53 - 1
 
+# Statements clickhouse_query runs. ClickHouse's read-only mode still allows some statements
+# that act on the server, such as BACKUP, SYSTEM and KILL, so anything else is refused.
+_READ_KEYWORDS = ("SELECT", "WITH", "SHOW", "DESC", "DESCRIBE", "EXISTS", "EXPLAIN")
+# Whitespace, comments and opening parentheses that may precede the first keyword.
+_LEADING = re.compile(r"\s+|--[^\n]*|/\*.*?\*/|\(", re.DOTALL)
+_KEYWORD = re.compile(r"[A-Za-z]+")
+_FORMAT_CLAUSE = re.compile(r"\bFORMAT\b", re.IGNORECASE)
+
 _SERVER_ERROR = re.compile(r"Code: (\d+)\. DB::\w*Exception: ([^\n]*)")
 # Version and URL suffixes, and the token list syntax errors append, are noise for the model.
 _NOISE = re.compile(r" Expected one of:.*$| \((?:version|for url) .*$")
+# aiohttp repeats the address and adds its TLS mode: "Cannot connect to host h:1 ssl:default [..]".
+_CONNECT_NOISE = re.compile(r"^(?:Network Error: )?Cannot connect to host \S+ ssl:\S+ ")
 
 _FORMAT_ERROR = (
     "Could not read the result. Remove any FORMAT clause from the statement; "
     "clickhouse_query chooses the output format itself."
+)
+_NOT_A_READ = (
+    "clickhouse_query only runs statements that start with SELECT, WITH, SHOW, DESCRIBE, EXISTS "
+    "or EXPLAIN. Other statements need clickhouse_execute, which is available only when "
+    "writing is enabled."
 )
 
 
@@ -71,13 +88,20 @@ class Database:
             self._client = None
 
     async def query(self, sql: str) -> QueryResult:
-        """Run one statement in read-only mode and return at most max_rows rows."""
+        """Run one reading statement in read-only mode and return at most max_rows rows."""
+        if _first_keyword(sql) not in _READ_KEYWORDS:
+            raise ToolError(_NOT_A_READ)
         client = await self._connect()
         settings = self._read_only_settings(client)
         try:
-            stream = await client.raw_stream(sql, settings=settings)
+            stream = await client.raw_stream(sql, settings=settings, fmt=_FORMAT)
         except Exception as exc:
-            raise self._translate(exc) from exc
+            error = self._translate(exc)
+            if _FORMAT_CLAUSE.search(sql) and "(FORMAT) (line" in str(error):
+                # The parser failed at the FORMAT clause appended here because the statement
+                # already has one.
+                error = ToolError(_FORMAT_ERROR)
+            raise error from exc
         try:
             async with stream:
                 return await _read_result(_chunks(stream), self._config.max_rows)
@@ -92,9 +116,22 @@ class Database:
             ) from exc
 
     async def execute(self, sql: str) -> ExecuteResult:
-        """Run one statement that may change data or schema."""
+        """Run one statement that may change data or schema, discarding any rows it returns."""
         client = await self._connect()
-        settings = _changeable(client.server_settings, {"max_execution_time": self._timeout})
+        settings = _changeable(
+            client.server_settings,
+            {
+                "max_execution_time": self._timeout,
+                # Rows a statement returns are not used; Null makes the server drop them.
+                "default_format": "Null",
+                # Bounds output when the statement names its own FORMAT. It does not limit
+                # INSERT ... SELECT or CREATE ... AS SELECT.
+                "max_result_bytes": MAX_RESULT_BYTES,
+                "result_overflow_mode": "break",
+            },
+        )
+        if "result_overflow_mode" not in settings:
+            settings.pop("max_result_bytes", None)
         try:
             summary = await client.command(sql, settings=settings)
         except Exception as exc:
@@ -122,6 +159,7 @@ class Database:
                         database=cfg.database,
                         secure=cfg.secure,
                         verify=cfg.verify,
+                        connect_timeout=_CONNECT_TIMEOUT,
                         send_receive_timeout=cfg.query_timeout + 10,
                     )
                 except Exception as exc:
@@ -149,21 +187,11 @@ class Database:
                     "readonly = 1 or 2 in its settings profile, or one allowed to change readonly."
                 )
             settings["readonly"] = 1
-        if not _is_changeable(server, "default_format"):
-            raise ToolError(
-                f"The ClickHouse user {cfg.user!r} may not change default_format, which "
-                "clickhouse_query needs to read results."
-            )
-        settings["default_format"] = _FORMAT
         optional = {
             "max_execution_time": self._timeout,
             # Lets the server stop after one row more than needed to detect truncation.
             "max_result_rows": cfg.max_rows + 1,
             "result_overflow_mode": "break",
-            # Keep large integers, decimals and NaN/Inf lossless by sending them as strings.
-            "output_format_json_quote_64bit_integers": 1,
-            "output_format_json_quote_decimals": 1,
-            "output_format_json_quote_denormals": 1,
         }
         applied = _changeable(server, optional)
         if "result_overflow_mode" not in applied:
@@ -186,17 +214,30 @@ class Database:
         cause = exc.__cause__ if isinstance(exc, OperationalError) else exc
         if isinstance(cause, TimeoutError):
             message = (
-                f"Timed out waiting for ClickHouse at {self._address} "
-                f"after {self._timeout + 10} seconds"
+                f"Timed out waiting for ClickHouse at {self._address} (connecting is limited to "
+                f"{_CONNECT_TIMEOUT} seconds, waiting for data to {self._timeout + 10} seconds)"
             )
         elif isinstance(exc, OperationalError):
-            reason = _first_line(exc).removeprefix("Network Error: ")
+            reason = _CONNECT_NOISE.sub("", _first_line(exc)).removeprefix("Network Error: ")
+            if reason.startswith("[") and reason.endswith("]"):
+                reason = reason[1:-1]
             message = f"Cannot reach ClickHouse at {self._address}: {reason}"
         elif isinstance(exc, DatabaseError):
             message = _server_message(str(exc)) or f"ClickHouse client error: {_first_line(exc)}"
         else:
             message = f"ClickHouse request failed: {type(exc).__name__}: {_first_line(exc)}"
         return ToolError(message[:600])
+
+
+def _first_keyword(sql: str) -> str:
+    """The statement's first keyword, after whitespace, comments and opening parentheses."""
+    position = 0
+    while match := _LEADING.match(sql, position):
+        if match.group().startswith("/*") and "/*" in match.group()[2:]:
+            return ""  # ClickHouse nests block comments; rather than follow them, refuse.
+        position = match.end()
+    keyword = _KEYWORD.match(sql, position)
+    return keyword.group().upper() if keyword else ""
 
 
 def _is_changeable(server: Mapping[str, SettingDef], name: str) -> bool:
@@ -238,6 +279,11 @@ class _Lines:
         self._chunks = aiter(chunks)
         self._buffer = bytearray()
 
+    @property
+    def pending(self) -> bytes:
+        """The start of the line not yet returned."""
+        return bytes(self._buffer[:1])
+
     async def next(self) -> bytes | None:
         while (end := self._buffer.find(b"\n")) < 0:
             if len(self._buffer) > MAX_RESULT_BYTES:
@@ -271,8 +317,6 @@ async def _read_result(chunks: AsyncIterator[bytes], max_rows: int) -> QueryResu
     lines = _Lines(chunks)
     try:
         names = await _parse_line(lines, await lines.next())
-        if names is None:  # No result set, as for USE or SYSTEM statements.
-            return QueryResult(columns=[], rows=[], row_count=0, truncated=False)
         types = await _parse_line(lines, await lines.next())
     except _LineTooLongError:
         raise ToolError("The result has too many columns to return; select fewer.") from None
@@ -280,37 +324,59 @@ async def _read_result(chunks: AsyncIterator[bytes], max_rows: int) -> QueryResu
         raise ToolError(_FORMAT_ERROR)
     columns = [Column(name=name, type=type_) for name, type_ in zip(names, types, strict=True)]
 
+    def result(rows: list[list[Any]], *, truncated: bool) -> QueryResult:
+        return QueryResult(columns=columns, rows=rows, row_count=len(rows), truncated=truncated)
+
     rows: list[list[Any]] = []
     size = 0
     while True:
         try:
             line = await lines.next()
         except _LineTooLongError:
-            return QueryResult(columns=columns, rows=rows, row_count=len(rows), truncated=True)
+            await _raise_unless_row(lines, lines.pending)
+            return result(rows, truncated=True)
         if line is None:
-            return QueryResult(columns=columns, rows=rows, row_count=len(rows), truncated=False)
+            return result(rows, truncated=False)
         size += len(line) + 1
         if len(rows) == max_rows or size > MAX_RESULT_BYTES:
-            return QueryResult(columns=columns, rows=rows, row_count=len(rows), truncated=True)
+            # Stop here, unless the line that did not fit is an error from ClickHouse.
+            await _raise_unless_row(lines, line)
+            return result(rows, truncated=True)
         row = await _parse_line(lines, line)
         if not isinstance(row, list) or len(row) != len(columns):
             raise ToolError(_FORMAT_ERROR)
         rows.append(row)
 
 
+async def _raise_unless_row(lines: _Lines, line: bytes) -> None:
+    """Rows start with "["; anything else where a row should be is an error ClickHouse sent."""
+    if not line.startswith(b"["):
+        raise await _stream_error(lines, line)
+
+
 async def _parse_line(lines: _Lines, line: bytes | None) -> Any:
     """Decode one line of the result.
 
-    A line that is not JSON is either the start of an error ClickHouse reports after it has
-    begun sending rows, or the output of a FORMAT clause in the statement.
+    Strings that are not valid UTF-8, which ClickHouse passes through as stored, come back
+    with replacement characters.
     """
     if line is None:
         return None
     try:
-        return json.loads(line, parse_int=_parse_int, parse_float=_parse_float)
+        return json.loads(
+            line.decode(errors="replace"), parse_int=_parse_int, parse_float=_parse_float
+        )
     except ValueError:
-        text = (line + b"\n" + await lines.rest()).decode(errors="replace")
-        raise ToolError(_server_message(text) or _FORMAT_ERROR) from None
+        raise await _stream_error(lines, line) from None
+
+
+async def _stream_error(lines: _Lines, line: bytes) -> ToolError:
+    """The error for a line where a row should be.
+
+    Either ClickHouse failed after it began sending rows, or the output is in another format.
+    """
+    text = (line + b"\n" + await lines.rest()).decode(errors="replace")
+    return ToolError(_server_message(text) or _FORMAT_ERROR)
 
 
 def _is_header(value: Any) -> bool:
@@ -318,18 +384,12 @@ def _is_header(value: Any) -> bool:
 
 
 def _parse_int(text: str) -> int | str:
-    """Keep integers that JSON consumers cannot hold exactly as strings.
-
-    Only needed when the user may not change output_format_json_quote_64bit_integers.
-    """
+    """Keep integers that JSON consumers cannot hold exactly as strings."""
     value = int(text)
     return value if abs(value) <= _MAX_SAFE_INT else text
 
 
 def _parse_float(text: str) -> float | str:
-    """Keep numbers a float cannot represent exactly as strings, for example wide Decimals.
-
-    Only needed when the user may not change output_format_json_quote_decimals.
-    """
+    """Keep numbers a float cannot represent exactly as strings, for example wide Decimals."""
     value = float(text)
     return value if Decimal(repr(value)) == Decimal(text) else text
